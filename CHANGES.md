@@ -1,13 +1,21 @@
 In development
 ==============
 
+- Restore dynamic functions whose cloudpickle state omits the submodule list.
+  Loading objects written by the standard library's default pickler already
+  uses `pickle.load`. ([PR #596](https://github.com/cloudpipe/cloudpickle/pull/596))
+
+3.1.3
+=====
+
 - Make pickling of functions depending on globals in notebook more
   deterministic. ([PR#560](https://github.com/cloudpipe/cloudpickle/pull/560))
 
-- Tolerate a missing `_cloudpickle_submodules` key when restoring the state of
-  a dynamic function, so that a malformed payload no longer crashes with an
-  opaque `KeyError`.
-  ([issue#593](https://github.com/cloudpipe/cloudpickle/issues/593))
+- Use PEP 621 metadata to fix building with `flit-core >= 4`.
+  ([PR #598]([PR#598](https://github.com/cloudpipe/cloudpickle/pull/598)))
+
+- Account for removed opcode in Python 3.16
+  ([PR #599]([PR#599](https://github.com/cloudpipe/cloudpickle/pull/599)))
 
 3.1.2
 =====
