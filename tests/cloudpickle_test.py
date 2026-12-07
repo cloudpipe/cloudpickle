@@ -3073,6 +3073,111 @@ class CloudPickleTest(unittest.TestCase):
         )
         assert_run_python_script(code)
 
+    def test_chained_exceptions(self):
+        # Explicit chaining: raise ... from ...
+        try:
+            try:
+                raise ValueError("inner")
+            except ValueError as inner:
+                raise RuntimeError("outer") from inner
+        except RuntimeError as exc:
+            explicit_exc = exc
+
+        rt = pickle_depickle(explicit_exc, protocol=self.protocol)
+        assert isinstance(rt, RuntimeError)
+        assert rt.args == ("outer",)
+        assert isinstance(rt.__cause__, ValueError)
+        assert rt.__cause__.args == ("inner",)
+        assert rt.__context__ is rt.__cause__
+        assert rt.__suppress_context__ is True
+
+        # Implicit chaining inside except block
+        try:
+            try:
+                raise KeyError("missing")
+            except KeyError:
+                raise RuntimeError("handling failed")
+        except RuntimeError as exc:
+            implicit_exc = exc
+
+        rt_imp = pickle_depickle(implicit_exc, protocol=self.protocol)
+        assert rt_imp.__cause__ is None
+        assert isinstance(rt_imp.__context__, KeyError)
+        assert rt_imp.__context__.args == ("missing",)
+        assert rt_imp.__suppress_context__ is False
+
+        # Suppressed context: raise ... from None
+        try:
+            try:
+                raise ValueError("hidden")
+            except ValueError:
+                raise RuntimeError("clean") from None
+        except RuntimeError as exc:
+            suppressed_exc = exc
+
+        rt_sup = pickle_depickle(suppressed_exc, protocol=self.protocol)
+        assert rt_sup.__cause__ is None
+        assert isinstance(rt_sup.__context__, ValueError)
+        assert rt_sup.__context__.args == ("hidden",)
+        assert rt_sup.__suppress_context__ is True
+
+        # Multi-level chain
+        try:
+            try:
+                try:
+                    raise OSError(2, "no file", "missing.txt")
+                except OSError as e1:
+                    raise LookupError("layer 2") from e1
+            except LookupError as e2:
+                raise RuntimeError("layer 3") from e2
+        except RuntimeError as exc:
+            deep_exc = exc
+
+        rt_deep = pickle_depickle(deep_exc, protocol=self.protocol)
+        assert isinstance(rt_deep.__cause__, LookupError)
+        assert isinstance(rt_deep.__cause__.__cause__, OSError)
+        assert rt_deep.__cause__.__cause__.filename == "missing.txt"
+
+    def test_chained_exception_cycles_and_dynamic_subclasses(self):
+        # Cyclic __context__ and self-referential __cause__
+        e1 = ValueError("a")
+        e2 = RuntimeError("b")
+        e1.__context__ = e2
+        e2.__context__ = e1
+        rt1 = pickle_depickle(e1, protocol=self.protocol)
+        assert isinstance(rt1.__context__, RuntimeError)
+        assert rt1.__context__.__context__ is rt1
+
+        # Locally-defined dynamic Exception subclass with custom state & notes
+        class LocalError(Exception):
+            def __init__(self, msg, code=0):
+                super().__init__(msg)
+                self.code = code
+
+        cause = LocalError("root", code=503)
+        outer = LocalError("wrapper", code=500)
+        outer.__cause__ = cause
+        if hasattr(outer, "add_note"):
+            outer.add_note("retry exhausted")
+
+        rt_dyn = pickle_depickle(outer, protocol=self.protocol)
+        assert rt_dyn.args == ("wrapper",)
+        assert rt_dyn.code == 500
+        assert rt_dyn.__cause__.args == ("root",)
+        assert rt_dyn.__cause__.code == 503
+        assert rt_dyn.__suppress_context__ is True
+        if hasattr(outer, "add_note"):
+            assert rt_dyn.__notes__ == ["retry exhausted"]
+
+        # Unchained exception still round-trips cleanly across protocols
+        plain = ValueError("plain")
+        for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+            rt_plain = pickle_depickle(plain, protocol=proto)
+            assert rt_plain.args == ("plain",)
+            assert rt_plain.__cause__ is None
+            assert rt_plain.__context__ is None
+            assert rt_plain.__suppress_context__ is False
+
 
 class Protocol2CloudPickleTest(CloudPickleTest):
     protocol = 2
