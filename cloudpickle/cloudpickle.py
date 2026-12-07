@@ -1235,6 +1235,31 @@ def _get_dataclass_field_type_sentinel(name):
     return _DATACLASSE_FIELD_TYPE_SENTINELS[name]
 
 
+def _exception_setstate(obj, state):
+    orig_state, orig_state_setter, cause, context, suppress_context = state
+    if orig_state_setter is not None:
+        orig_state_setter(obj, orig_state)
+    elif orig_state is not None:
+        setstate = getattr(obj, "__setstate__", None)
+        if setstate is not None:
+            setstate(orig_state)
+        else:
+            slotstate = None
+            if isinstance(orig_state, tuple) and len(orig_state) == 2:
+                orig_state, slotstate = orig_state
+            if orig_state:
+                obj.__dict__.update(orig_state)
+            if slotstate:
+                for k, v in slotstate.items():
+                    setattr(obj, k, v)
+    # Restore __suppress_context__ last because setting __cause__ unconditionally
+    # flips __suppress_context__ to True in CPython.
+    obj.__context__ = context
+    obj.__cause__ = cause
+    obj.__suppress_context__ = suppress_context
+    return obj
+
+
 class Pickler(pickle.Pickler):
     # set of reducers defined and used by cloudpickle (private)
     _dispatch_table = {}
@@ -1288,6 +1313,33 @@ class Pickler(pickle.Pickler):
             return NotImplemented
         else:
             return self._dynamic_function_reduce(obj)
+
+    def _exception_reduce(self, obj):
+        """Reducer for BaseException instances preserving chained exception state."""
+        cause = obj.__cause__
+        context = obj.__context__
+        suppress_context = obj.__suppress_context__
+        if cause is None and context is None and not suppress_context:
+            return NotImplemented
+
+        reduce_fn = self.dispatch_table.get(type(obj))
+        if reduce_fn is not None:
+            reduced = reduce_fn(obj)
+        else:
+            proto = pickle.HIGHEST_PROTOCOL if self.proto < 0 else self.proto
+            reduced = obj.__reduce_ex__(proto)
+
+        if not isinstance(reduced, tuple) or len(reduced) < 2:
+            return NotImplemented
+
+        n = len(reduced)
+        func, args = reduced[0], reduced[1]
+        orig_state = reduced[2] if n >= 3 else None
+        listitems = reduced[3] if n >= 4 else None
+        dictitems = reduced[4] if n >= 5 else None
+        orig_state_setter = reduced[5] if n >= 6 else None
+        state = (orig_state, orig_state_setter, cause, context, suppress_context)
+        return (func, args, state, listitems, dictitems, _exception_setstate)
 
     def _function_getnewargs(self, func):
         code = func.__code__
@@ -1407,6 +1459,8 @@ class Pickler(pickle.Pickler):
                 return _class_reduce(obj)
             elif isinstance(obj, types.FunctionType):
                 return self._function_reduce(obj)
+            elif isinstance(obj, BaseException):
+                return self._exception_reduce(obj)
             else:
                 # fallback to save_global, including the Pickler's
                 # dispatch_table
@@ -1519,6 +1573,13 @@ class Pickler(pickle.Pickler):
             self.save_reduce(*rv, obj=obj)
 
         dispatch[types.FunctionType] = save_function
+
+        def save(self, obj, save_persistent_id=True):
+            if isinstance(obj, BaseException) and id(obj) not in self.memo:
+                rv = self._exception_reduce(obj)
+                if rv is not NotImplemented:
+                    return self._save_reduce_pickle5(*rv, obj=obj)
+            return super().save(obj, save_persistent_id=save_persistent_id)
 
 
 # Shorthands similar to pickle.dump/pickle.dumps
