@@ -1,6 +1,9 @@
 In development
 ==============
 
+- Support pickling unused context managers backed by Python generator functions
+  and functions decorated with them.
+
 3.1.3
 =====
 
