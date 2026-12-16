@@ -120,6 +120,33 @@ situations:
 - If a function pickled by reference uses a function pickled by value during its execution.
 
 
+Dynamically accessed submodules
+------------------------------
+
+When pickling a function by value, `cloudpickle` detects imported submodules
+used through attribute access, such as `concurrent.futures`. It may miss a
+submodule accessed dynamically through `getattr`, `vars`, or `__dict__`.
+For example:
+
+```python
+import concurrent.futures
+import cloudpickle
+
+
+def executor_type():
+    return getattr(concurrent, "futures").ThreadPoolExecutor
+
+
+pickled_function = cloudpickle.dumps(executor_type)
+```
+
+Loading and calling this function in a fresh process can raise `AttributeError`
+if `concurrent.futures` has not been imported there. Use direct attribute access
+(`concurrent.futures.ThreadPoolExecutor`) or explicitly import the submodule in
+the receiving process before calling the function. The submodule must be
+installed in that environment.
+
+
 Running the tests
 -----------------
 
