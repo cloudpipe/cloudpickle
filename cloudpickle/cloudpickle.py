@@ -6,7 +6,7 @@ clusters (such as PySpark, Dask, Ray...) with interactively defined code
 
 In particular this pickler adds the following features:
 - serialize interactively-defined or locally-defined functions, classes,
-  enums, typevars, lambdas and nested functions to compiled byte code;
+  enums, typevars, type aliases, lambdas and nested functions to compiled byte code;
 - deal with some other non-serializable objects in an ad-hoc manner where
   applicable.
 
@@ -60,6 +60,7 @@ import dis
 from enum import Enum
 import io
 import itertools
+import keyword
 import logging
 import opcode
 import pickle
@@ -628,6 +629,125 @@ def _typevar_reduce(obj):
         return (_make_typevar, _decompose_typevar(obj))
 
     return (getattr, module_and_name)
+
+
+def _make_type_param(type_param_class, name, kwargs, class_tracker_id):
+    type_param = type_param_class(name, **kwargs)
+    return _lookup_class_or_track(class_tracker_id, type_param)
+
+
+def _type_param_reduce(obj):
+    # Reducer for the type parameters other than TypeVar: ParamSpec and
+    # TypeVarTuple.
+    module_and_name = _lookup_module_and_qualname(obj, name=obj.__name__)
+    if module_and_name is not None and not _is_registered_pickle_by_value(
+        module_and_name[0]
+    ):
+        return (getattr, module_and_name)
+
+    # The supported options depend on the class and on the version of Python.
+    options = ("bound", "covariant", "contravariant", "infer_variance", "default")
+    kwargs = {
+        option: getattr(obj, f"__{option}__")
+        for option in options
+        if hasattr(obj, f"__{option}__")
+    }
+    return (
+        _make_type_param,
+        (type(obj), obj.__name__, kwargs, _get_or_create_tracker_id(obj)),
+    )
+
+
+def _make_type_alias(name, value, type_params, module):
+    # TypeAliasType reads __module__ from the globals of its caller and does not
+    # allow to change it afterwards.
+    return eval(
+        "TypeAliasType(name, value, type_params=type_params)",
+        {
+            "__name__": module,
+            "TypeAliasType": typing.TypeAliasType,
+            "name": name,
+            "value": value,
+            "type_params": type_params,
+        },
+    )
+
+
+def _make_lazy_type_alias(name, namespace):
+    # The value is only looked up in namespace when it is first needed, which lets
+    # _type_alias_setstate provide it once the alias itself exists. The statement
+    # is in a string because it is a syntax error before Python 3.12.
+    result = {}
+    exec(f"type {name} = _value", namespace, result)
+    return result[name]
+
+
+def _type_alias_setstate(obj, state):
+    namespace, value = state
+    namespace["_value"] = value
+
+
+def _is_recursive_generic_type_alias(obj):
+    """Test whether a generic type alias is needed to build its own value"""
+    if not obj.__type_params__:
+        return False
+    seen = set()
+    to_visit = [obj.__value__]
+    while to_visit:
+        current = to_visit.pop()
+        if current is obj:
+            return True
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, (list, tuple)):
+            to_visit.extend(current)
+        elif isinstance(current, typing.TypeAliasType):
+            # The other aliases are created before their value, see below.
+            if current.__type_params__:
+                to_visit.append(current.__value__)
+        else:
+            to_visit.append(typing.get_origin(current))
+            to_visit.extend(typing.get_args(current))
+    return False
+
+
+def _type_alias_reduce(obj):
+    module_and_name = _lookup_module_and_qualname(obj, name=obj.__name__)
+    if module_and_name is not None and not _is_registered_pickle_by_value(
+        module_and_name[0]
+    ):
+        return (getattr, module_and_name)
+
+    name, type_params, module = obj.__name__, obj.__type_params__, obj.__module__
+    try:
+        value = obj.__value__
+        by_reference = _is_recursive_generic_type_alias(obj)
+    except Exception:
+        # The value is evaluated lazily and can refer to names that do not exist at
+        # runtime, for instance if they are imported under TYPE_CHECKING.
+        by_reference = True
+    if by_reference:
+        # There is no value to pickle, or no way to create the alias before its
+        # value: TypeAliasType needs the value and the type statement does not
+        # accept existing type parameters.
+        return name
+
+    if type_params or not name.isidentifier() or keyword.iskeyword(name):
+        return (_make_type_alias, (name, value, type_params, module))
+
+    # The value can refer to the alias itself, as in:
+    #     type Json = dict[str, Json] | list[Json] | str | None
+    # The alias is therefore created (and memoized) before its value.
+    namespace = {"__name__": module}
+    return (
+        _make_lazy_type_alias,
+        (name, namespace),
+        (namespace, value),
+        None,
+        None,
+        _type_alias_setstate,
+    )
 
 
 def _get_bases(typ):
@@ -1253,6 +1373,12 @@ class Pickler(pickle.Pickler):
     _dispatch_table[types.MappingProxyType] = _mappingproxy_reduce
     _dispatch_table[weakref.WeakSet] = _weakset_reduce
     _dispatch_table[typing.TypeVar] = _typevar_reduce
+    if hasattr(typing, "ParamSpec"):  # Python 3.10+
+        _dispatch_table[typing.ParamSpec] = _type_param_reduce
+    if hasattr(typing, "TypeVarTuple"):  # Python 3.11+
+        _dispatch_table[typing.TypeVarTuple] = _type_param_reduce
+    if hasattr(typing, "TypeAliasType"):  # Python 3.12+
+        _dispatch_table[typing.TypeAliasType] = _type_alias_reduce
     _dispatch_table[_collections_abc.dict_keys] = _dict_keys_reduce
     _dispatch_table[_collections_abc.dict_values] = _dict_values_reduce
     _dispatch_table[_collections_abc.dict_items] = _dict_items_reduce

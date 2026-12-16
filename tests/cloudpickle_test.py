@@ -4,6 +4,7 @@ import collections
 import base64
 import dataclasses
 import functools
+import importlib
 import io
 import itertools
 import logging
@@ -2590,6 +2591,180 @@ class CloudPickleTest(unittest.TestCase):
         from typing import AnyStr
 
         assert AnyStr is pickle_depickle(AnyStr, protocol=self.protocol)
+
+    @pytest.mark.skipif(sys.version_info < (3, 11), reason="needs TypeVarTuple")
+    def test_pickle_dynamic_paramspec_and_typevartuple(self):
+        P = typing.ParamSpec("P", covariant=True)
+        Ts = typing.TypeVarTuple("Ts")
+
+        def check(P, Ts):
+            assert type(P) is typing.ParamSpec and type(Ts) is typing.TypeVarTuple
+            assert (P.__name__, Ts.__name__) == ("P", "Ts")
+            assert P.__covariant__ and not P.__contravariant__
+            return P, Ts
+
+        with subprocess_worker(protocol=self.protocol) as worker:
+            assert worker.run(check, P, Ts) == (P, Ts)
+
+    @pytest.mark.skipif(sys.version_info < (3, 13), reason="needs PEP 696")
+    def test_pickle_dynamic_type_param_defaults(self):
+        P = typing.ParamSpec("P", default=[int, str])
+        Ts = typing.TypeVarTuple("Ts", default=typing.Unpack[tuple[int, str]])
+
+        def check(P, Ts, no_default):
+            assert P.__default__ == [int, str]
+            assert Ts.__default__ == typing.Unpack[tuple[int, str]]
+            assert not no_default.has_default()
+
+        with subprocess_worker(protocol=self.protocol) as worker:
+            worker.run(check, P, Ts, typing.ParamSpec("Q"))
+
+    def _check_type_aliases_in_main(self, aliases, check):
+        # The type statement is a syntax error before Python 3.12, hence the script.
+        # Nothing is defined outside of the main block: the worker would otherwise
+        # find the aliases in its own __main__ module when it is spawned.
+        body = [
+            textwrap.dedent(aliases),
+            "def check():",
+            textwrap.indent(textwrap.dedent(check), " " * 4),
+            f"with subprocess_worker(protocol={self.protocol}) as worker:",
+            "    worker.run(check)",
+        ]
+        code = "\n".join(
+            [
+                "import typing",
+                "from collections.abc import Callable",
+                "from testutils import subprocess_worker",
+                "if __name__ == '__main__':",
+                textwrap.indent("\n".join(body), " " * 4),
+            ]
+        )
+        assert_run_python_script(code)
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="needs PEP 695")
+    def test_type_alias_in_main(self):
+        # https://github.com/joblib/joblib/issues/1728
+        self._check_type_aliases_in_main(
+            """
+            type Pair = tuple[int, int]
+            type Nothing = None
+            Spaced = typing.TypeAliasType("not an identifier", Pair)
+
+            def swap(pair: Pair) -> Pair:
+                return pair[::-1]
+            """,
+            """
+            assert swap((1, 2)) == (2, 1)
+            assert swap.__annotations__ == {"pair": Pair, "return": Pair}
+            assert type(Pair) is typing.TypeAliasType
+            assert (Pair.__name__, Pair.__module__) == ("Pair", "__main__")
+            assert Pair.__value__ == tuple[int, int]
+            assert Pair.__type_params__ == ()
+            assert Nothing.__value__ is None
+            assert Spaced.__name__ == "not an identifier"
+            assert Spaced.__module__ == "__main__"
+            assert Spaced.__value__ is Pair
+            """,
+        )
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="needs PEP 695")
+    def test_recursive_type_alias_in_main(self):
+        self._check_type_aliases_in_main(
+            """
+            type Json = dict[str, Json] | list[Json] | str | None
+            type Even = tuple[int, Odd] | None
+            type Odd = tuple[int, Even]
+            type Nodes = list[Node]
+
+            class Node:
+                def children(self) -> Nodes: ...
+            """,
+            """
+            assert Json.__value__ == dict[str, Json] | list[Json] | str | None
+            assert Even.__value__ == tuple[int, Odd] | None
+            assert Odd.__value__ == tuple[int, Even]
+            assert Nodes.__value__ == list[Node]
+            assert Node.children.__annotations__ == {"return": Nodes}
+            """,
+        )
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="needs PEP 695")
+    def test_generic_type_alias_in_main(self):
+        self._check_type_aliases_in_main(
+            """
+            type Items[T: int] = list[T]
+            type Handler[**P, R] = Callable[P, R]
+            type Row[*Ts] = tuple[int, *Ts]
+            type Wrapped[T] = T | Wrapper
+            type Wrapper = list[Wrapped[int]]
+            """,
+            """
+            (T,) = Items.__type_params__
+            assert (T.__name__, T.__bound__) == ("T", int)
+            assert (Items.__name__, Items.__module__) == ("Items", "__main__")
+            assert Items.__value__ == list[T]
+            assert Items[bool].__origin__ is Items
+            P, R = Handler.__type_params__
+            assert type(P) is typing.ParamSpec
+            assert Handler.__value__ == Callable[P, R]
+            (Ts,) = Row.__type_params__
+            assert type(Ts) is typing.TypeVarTuple
+            assert Row.__value__ == tuple[int, *Ts]
+            (T,) = Wrapped.__type_params__
+            assert Wrapped.__value__ == T | Wrapper
+            assert Wrapper.__value__ == list[Wrapped[int]]
+            """,
+        )
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="needs PEP 695")
+    def test_type_alias_by_reference(self):
+        # These aliases cannot be rebuilt from their value.
+        assert_run_python_script(
+            textwrap.dedent(
+                f"""
+            import pickle
+            import cloudpickle
+
+            type Undefined = does_not_exist
+            type Tree[T] = T | list[Tree[T]]
+            type Left[T] = list[Right[T]]
+            type Right[T] = dict[T, Left[T]]
+
+            for alias in (Undefined, Tree, Left, Right):
+                payload = cloudpickle.dumps(alias, protocol={self.protocol})
+                assert pickle.loads(payload) is alias
+            """
+            )
+        )
+
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="needs PEP 695")
+    def test_type_alias_in_module(self):
+        module_name = "_cloudpickle_type_alias_module"
+        with open(os.path.join(self.tmpdir, f"{module_name}.py"), "w") as f:
+            f.write("type Pair = tuple[int, int]\ntype Items[T] = list[T]\n")
+        sys.path.insert(0, self.tmpdir)
+        try:
+            module = importlib.import_module(module_name)
+            aliases = (module.Pair, module.Items)
+            for alias in aliases:
+                assert pickle_depickle(alias, protocol=self.protocol) is alias
+
+            def check():
+                assert module_name not in sys.modules
+                pair, items = aliases
+                assert pair.__module__ == items.__module__ == module_name
+                assert pair.__value__ == tuple[int, int]
+                assert items.__value__ == list[items.__type_params__[0]]
+
+            register_pickle_by_value(module)
+            try:
+                with subprocess_worker(protocol=self.protocol) as worker:
+                    worker.run(check)
+            finally:
+                unregister_pickle_by_value(module)
+        finally:
+            sys.path.remove(self.tmpdir)
+            sys.modules.pop(module_name, None)
 
     def test_generic_type(self):
         T = typing.TypeVar("T")

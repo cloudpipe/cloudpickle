@@ -1,6 +1,12 @@
 In development
 ==============
 
+- Pickle type aliases created with the `type` statement (PEP 695) by value when
+  they are defined in `__main__`, locally or in a module registered with
+  `register_pickle_by_value`. `ParamSpec` and `TypeVarTuple` objects are now
+  handled like `TypeVar` objects.
+  ([joblib issue #1728](https://github.com/joblib/joblib/issues/1728))
+
 3.1.3
 =====
 
