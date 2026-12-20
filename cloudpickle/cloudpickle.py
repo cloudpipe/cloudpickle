@@ -58,6 +58,7 @@ import copyreg
 import dataclasses
 import dis
 from enum import Enum
+from inspect import getattr_static
 import io
 import itertools
 import logging
@@ -671,17 +672,39 @@ def _make_dict_items(obj, is_ordered=False):
 
 def _class_getnewargs(obj):
     type_kwargs = {}
+    bases = _get_bases(obj)
+    metaclass = type(obj)
     if "__module__" in obj.__dict__:
         type_kwargs["__module__"] = obj.__module__
+    # Declared slots must be present at class creation to restore the layout.
+    # The final class dictionary cannot tell us whether a custom metaclass
+    # supplied those slots itself. Leave its namespace alone unless it uses
+    # standard construction hooks. NamedTuple also generates its own slots.
+    named_tuple_bases = (
+        typing.NamedTuple,
+        getattr(sys.modules.get("typing_extensions"), "NamedTuple", None),
+    )
+    if (
+        "__slots__" in obj.__dict__
+        and not any(base in named_tuple_bases for base in bases)
+        and any(
+            all(
+                getattr_static(metaclass, hook) is getattr_static(standard_meta, hook)
+                for hook in ("__prepare__", "__new__", "__init__")
+            )
+            for standard_meta in (type, abc.ABCMeta)
+        )
+    ):
+        type_kwargs["__slots__"] = obj.__slots__
 
     __dict__ = obj.__dict__.get("__dict__", None)
     if isinstance(__dict__, property):
         type_kwargs["__dict__"] = __dict__
 
     return (
-        type(obj),
+        metaclass,
         obj.__name__,
-        _get_bases(obj),
+        bases,
         type_kwargs,
         _get_or_create_tracker_id(obj),
         None,
