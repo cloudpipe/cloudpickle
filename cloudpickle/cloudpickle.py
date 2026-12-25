@@ -1135,6 +1135,15 @@ def _dataclass_field_base_reduce(obj):
     return _get_dataclass_field_type_sentinel, (obj.name,)
 
 
+def _make_dataclass_sentinel_reduce(sentinel, attr_name):
+    def _reduce(obj):
+        if obj is sentinel:
+            return getattr, (dataclasses, attr_name)
+        return obj.__reduce_ex__(2)
+
+    return _reduce
+
+
 # COLLECTIONS OF OBJECTS STATE SETTERS
 # ------------------------------------
 # state setters are called at unpickling time, once the object is created and
@@ -1264,6 +1273,18 @@ class Pickler(pickle.Pickler):
     _dispatch_table[abc.abstractstaticmethod] = _classmethod_reduce
     _dispatch_table[abc.abstractproperty] = _property_reduce
     _dispatch_table[dataclasses._FIELD_BASE] = _dataclass_field_base_reduce
+    _dispatch_table[dataclasses._MISSING_TYPE] = _make_dataclass_sentinel_reduce(
+        dataclasses.MISSING, "MISSING"
+    )
+    _dispatch_table[dataclasses._HAS_DEFAULT_FACTORY_CLASS] = (
+        _make_dataclass_sentinel_reduce(
+            dataclasses._HAS_DEFAULT_FACTORY, "_HAS_DEFAULT_FACTORY"
+        )
+    )
+    if hasattr(dataclasses, "_KW_ONLY_TYPE"):
+        _dispatch_table[dataclasses._KW_ONLY_TYPE] = _make_dataclass_sentinel_reduce(
+            dataclasses.KW_ONLY, "KW_ONLY"
+        )
 
     dispatch_table = ChainMap(_dispatch_table, copyreg.dispatch_table)
 

@@ -4,6 +4,7 @@ import collections
 import base64
 import dataclasses
 import functools
+import inspect
 import io
 import itertools
 import logging
@@ -3016,6 +3017,109 @@ class CloudPickleTest(unittest.TestCase):
 
         for f in found_fields:
             assert f._field_type is expected_ftypes[f.name]
+
+    def test_dataclass_sentinels_preserve_identity(self):
+        sentinels = [
+            ("MISSING", dataclasses.MISSING),
+            ("_HAS_DEFAULT_FACTORY", dataclasses._HAS_DEFAULT_FACTORY),
+        ]
+        if hasattr(dataclasses, "KW_ONLY"):
+            sentinels.append(("KW_ONLY", dataclasses.KW_ONLY))
+
+        for name, sentinel in sentinels:
+            assert pickle_depickle(sentinel, protocol=self.protocol) is sentinel
+
+        def check_in_worker(attr_name, obj):
+            return obj is getattr(dataclasses, attr_name)
+
+        with subprocess_worker(protocol=self.protocol) as worker:
+            for name, sentinel in sentinels:
+                assert worker.run(check_in_worker, name, sentinel) is True
+
+        # Non-singleton instances of the sentinel classes should remain distinct.
+        for sentinel_cls, sentinel in (
+            (dataclasses._MISSING_TYPE, dataclasses.MISSING),
+            (dataclasses._HAS_DEFAULT_FACTORY_CLASS, dataclasses._HAS_DEFAULT_FACTORY),
+        ):
+            custom = sentinel_cls()
+            custom.tag = 42
+            restored = pickle_depickle(custom, protocol=self.protocol)
+            assert restored is not sentinel
+            assert type(restored) is sentinel_cls
+            assert restored.tag == 42
+
+    def test_dataclass_subclass_after_unpickling(self):
+        if hasattr(dataclasses, "KW_ONLY"):
+
+            @dataclasses.dataclass
+            class Base:
+                x: int
+                y: str = "hello"
+                items: list = dataclasses.field(default_factory=list)
+                _: dataclasses.KW_ONLY
+                flag: bool = False
+
+        else:
+
+            @dataclasses.dataclass
+            class Base:
+                x: int
+                y: str = "hello"
+                items: list = dataclasses.field(default_factory=list)
+
+        def check_dataclass(cls):
+            fields = {f.name: f for f in dataclasses.fields(cls)}
+            assert fields["x"].default is dataclasses.MISSING
+            assert fields["x"].default_factory is dataclasses.MISSING
+            assert fields["y"].default == "hello"
+            assert fields["y"].default_factory is dataclasses.MISSING
+            assert fields["items"].default is dataclasses.MISSING
+            assert fields["items"].default_factory is list
+            assert (
+                inspect.signature(cls).parameters["items"].default
+                is dataclasses._HAS_DEFAULT_FACTORY
+            )
+            if hasattr(dataclasses, "KW_ONLY"):
+                assert cls.__annotations__["_"] is dataclasses.KW_ONLY
+
+            @dataclasses.dataclass
+            class Child(cls):
+                extra: int = 1
+
+            with pytest.raises(TypeError):
+                Child()
+
+            c = Child(10)
+            assert (c.x, c.y, c.items, c.extra) == (10, "hello", [], 1)
+            if hasattr(dataclasses, "KW_ONLY"):
+                assert c.flag is False
+                assert Child(10, flag=True).flag is True
+                with pytest.raises(TypeError):
+                    Child(10, "hello", [], 1, True)
+
+            Child2 = dataclasses.make_dataclass(
+                "Child2", [("extra", int, 2)], bases=(cls,)
+            )
+            with pytest.raises(TypeError):
+                Child2()
+            c2 = Child2(20)
+            assert (c2.x, c2.y, c2.items, c2.extra) == (20, "hello", [], 2)
+            return "ok"
+
+        with subprocess_worker(protocol=self.protocol) as worker:
+            assert worker.run(check_dataclass, Base) == "ok"
+
+        # Same-process round-trip must not corrupt Base's field sentinels either.
+        restored = pickle_depickle(Base, protocol=self.protocol)
+        assert restored is Base
+        assert check_dataclass(restored) == "ok"
+
+    def test_function_default_dataclass_missing_sentinel(self):
+        def f(value=dataclasses.MISSING):
+            return value is dataclasses.MISSING
+
+        with subprocess_worker(protocol=self.protocol) as worker:
+            assert worker.run(f) is True
 
     def test_interactively_defined_dataclass_with_initvar_and_classvar(self):
         code = """if __name__ == "__main__":
