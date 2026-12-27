@@ -90,7 +90,7 @@ switch to serialization by value; instead, it relies on its default mode, which
 is serialization by reference. However, since `cloudpickle 2.0.0`, one can
 explicitly specify modules for which serialization by value should be used,
 using the
-`register_pickle_by_value(module)`/`/unregister_pickle_by_value(module)` API:
+`register_pickle_by_value(module)`/`unregister_pickle_by_value(module)` API:
 
 ```python
 >>> import cloudpickle
@@ -104,6 +104,35 @@ using the
 Using this API, there is no need to re-install the new version of the module on
 all the worker nodes nor to restart the workers: restarting the client Python
 process with the new source code is enough.
+
+A function defined in `__main__` can still depend on a module that the
+worker cannot import. For example, suppose a local file `ext.py` defines
+`add(a, b)` to return `a + b`. In this script, `compute` is pickled by value, but
+`add` is pickled by reference by default. Loading the result on a worker
+without `ext` would raise `ModuleNotFoundError`.
+
+Register the module that defines the helper before serializing the function:
+
+```python
+import cloudpickle
+import ext
+from ext import add
+
+
+def compute(a, b):
+    return add(a, b)
+
+
+cloudpickle.register_pickle_by_value(ext)
+try:
+    payload = cloudpickle.dumps(compute)
+finally:
+    cloudpickle.unregister_pickle_by_value(ext)
+```
+
+The worker can now call `cloudpickle.loads(payload)(2, 3)` and get `5`
+without installing `ext`. Moving `from ext import add` inside `compute`
+would make the worker import `ext` when it calls the function.
 
 Note that this feature is still **experimental**, and may fail in the following
 situations:
