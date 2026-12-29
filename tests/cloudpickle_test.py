@@ -2971,6 +2971,16 @@ class CloudPickleTest(unittest.TestCase):
             if "_cloudpickle_testpkg" in list_registry_pickle_by_value():
                 unregister_pickle_by_value(_cloudpickle_testpkg)
 
+    def test_function_dict_non_string_keys(self):
+        def func():
+            pass
+
+        for key in [("a", "b"), 42]:
+            with self.subTest(key=key):
+                func.__dict__ = {"ab": "attribute", key: "metadata"}
+                restored = pickle_depickle(func, protocol=self.protocol)
+                assert restored.__dict__ == func.__dict__
+
     def test_deterministic_pickle_bytes_for_function(self):
         # Ensure that functions with references to several global names are
         # pickled to fixed bytes that do not depend on the PYTHONHASHSEED of
