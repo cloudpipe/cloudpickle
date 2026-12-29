@@ -750,7 +750,8 @@ def _function_getstate(func):
 
     # Hack to circumvent non-predictable memoization caused by string interning.
     # See the inline comment in _class_setstate for details.
-    state = {"".join(k): v for k, v in func.__dict__.items()}
+    # Only copy plain strings. Joining a tuple key could overwrite an attribute.
+    state = {("".join(k) if type(k) is str else k): v for k, v in func.__dict__.items()}
     return state, slotstate
 
 
