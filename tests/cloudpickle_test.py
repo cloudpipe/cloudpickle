@@ -2660,6 +2660,38 @@ class CloudPickleTest(unittest.TestCase):
                 assert check_mro(klass, mro)
                 assert worker.run(check_mro, klass, mro) == "ok"
 
+    def test_class_with_init_subclass_argument(self):
+        # Regression test for issue #527: unpickling a class whose
+        # base defines __init_subclass__ with a required argument.
+        class Base:
+            def __init_subclass__(cls, /, arg, **kwargs):
+                super().__init_subclass__(**kwargs)
+                cls.arg = arg
+
+        class Child(Base, arg="hello"):
+            pass
+
+        loaded = pickle_depickle(Child, protocol=self.protocol)
+        assert loaded.arg == "hello"
+        assert loaded.__bases__[0].__name__ == "Base"
+
+        with subprocess_worker(protocol=self.protocol) as worker:
+
+            def check_arg(klass):
+                return klass.arg
+
+            assert worker.run(check_arg, Child) == "hello"
+
+        # The original __init_subclass__ must be restored after
+        # unpickling: new subclasses still require the argument.
+        class Child2(Base, arg="world"):
+            pass
+
+        assert Child2.arg == "world"
+        with pytest.raises(TypeError):
+            class Child3(Base):
+                pass
+
     def test_locally_defined_class_with_type_hints(self):
         with subprocess_worker(protocol=self.protocol) as worker:
             for type_ in _all_types_to_test():
