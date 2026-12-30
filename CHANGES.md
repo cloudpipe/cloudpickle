@@ -1,6 +1,9 @@
 In development
 ==============
 
+- Fix unpickling of a class whose base class defines
+  ``__init_subclass__`` with required keyword arguments.
+
 3.1.3
 =====
 

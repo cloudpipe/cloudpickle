@@ -557,9 +557,73 @@ def _make_skeleton_class(
     # dynamically created or reconstructed from a pickled stream.
     type_kwargs = {sys.intern(k): v for k, v in type_kwargs.items()}
 
-    skeleton_class = types.new_class(
-        name, bases, {"metaclass": type_constructor}, lambda ns: ns.update(type_kwargs)
-    )
+    try:
+        skeleton_class = types.new_class(
+            name,
+            bases,
+            {"metaclass": type_constructor},
+            lambda ns: ns.update(type_kwargs),
+        )
+    except TypeError:
+        # A base class may define __init_subclass__ with required
+        # keyword arguments, e.g. ``class Child(Base, arg="hello")``.
+        # Those arguments are not stored on the class, so they cannot
+        # be recovered here. The skeleton is intentionally empty and
+        # _class_setstate restores the attributes that
+        # __init_subclass__ set at pickling time, so bypass it while
+        # creating the skeleton: temporarily replace it on each base
+        # with a no-op and restore it afterwards.
+        def _noop_init_subclass(cls, *args, **kwargs):
+            return None
+
+        patched = []
+        for base in bases:
+            target = base if isinstance(base, type) else getattr(
+                base, "__origin__", None
+            )
+            if not isinstance(target, type) or target is object:
+                continue
+            if not any(
+                "__init_subclass__" in klass.__dict__
+                for klass in target.__mro__
+                if klass is not object
+            ):
+                continue
+            if any(target is seen for seen, _, _ in patched):
+                continue
+            try:
+                original = target.__dict__.get("__init_subclass__")
+                target.__init_subclass__ = classmethod(_noop_init_subclass)
+            except Exception:
+                continue
+            # original is None when __init_subclass__ is only
+            # inherited; restoring then means deleting our entry.
+            patched.append((target, original is not None, original))
+        try:
+            try:
+                skeleton_class = types.new_class(
+                    name,
+                    bases,
+                    {"metaclass": type_constructor},
+                    lambda ns: ns.update(type_kwargs),
+                )
+            except TypeError:
+                # The metaclass itself may require class-creation
+                # keyword arguments. Bypass its __init__ as well;
+                # the class state is restored by _class_setstate.
+                namespace = dict(type_kwargs)
+                skeleton_class = type.__new__(
+                    type_constructor, name, bases, namespace
+                )
+        finally:
+            for target, had_own, original in reversed(patched):
+                try:
+                    if had_own:
+                        target.__init_subclass__ = original
+                    else:
+                        del target.__init_subclass__
+                except Exception:
+                    pass
 
     return _lookup_class_or_track(class_tracker_id, skeleton_class)
 
