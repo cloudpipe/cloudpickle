@@ -321,6 +321,12 @@ def _extract_code_globals(co):
         # bytes as a results.
         out_names = {name: None for name in _walk_global_ops(co)}
 
+        class_exit_bound = None
+        if not (co.co_flags & 0x1):  # CO_OPTIMIZED: class body scope
+            class_names, class_exit_bound = _extract_class_body_globals(co)
+            for name in class_names:
+                out_names[name] = None
+
         # Declaring a function inside another one using the "def ..." syntax
         # generates a constant code object corresponding to the one of the
         # nested function's As the nested function may itself need global
@@ -331,6 +337,13 @@ def _extract_code_globals(co):
             for const in co.co_consts:
                 if isinstance(const, types.CodeType):
                     out_names.update(_extract_code_globals(const))
+                    if class_exit_bound is not None:
+                        # Lazy __annotate__ functions and type alias values
+                        # read the class namespace dict first, falling back to
+                        # globals via LOAD_FROM_DICT_OR_GLOBALS.
+                        for name in _walk_dict_or_global_ops(const):
+                            if name not in class_exit_bound:
+                                out_names[name] = None
 
         _extract_code_globals_cache[co] = out_names
 
@@ -421,6 +434,108 @@ def _walk_global_ops(code):
         op = instr.opcode
         if op in GLOBAL_OPS:
             yield instr.argval
+
+
+def _walk_dict_or_global_ops(code):
+    """Yield names read with LOAD_FROM_DICT_OR_GLOBALS in code itself."""
+    load_from_dict = opcode.opmap.get("LOAD_FROM_DICT_OR_GLOBALS")
+    if load_from_dict is not None:
+        for instr in dis.get_instructions(code):
+            if instr.opcode == load_from_dict:
+                yield instr.argval
+
+
+def _extract_class_body_globals(co):
+    """Find globals read via LOAD_NAME in a class body, plus bound-at-exit names.
+
+    Class bodies resolve LOAD_NAME against class locals before globals. Track
+    definitely-bound local names by intersecting bindings across control-flow
+    predecessors, so class-level assignments shadowing unpicklable globals are
+    not pickled, while conditional assignments can still fall back to globals.
+    """
+    try:
+        instrs = list(dis.get_instructions(co, show_caches=True))
+    except TypeError:  # Python < 3.11 has no show_caches parameter
+        instrs = list(dis.get_instructions(co))
+    n = len(instrs)
+    if not n:
+        return [], frozenset()
+
+    load_name = opcode.opmap["LOAD_NAME"]
+    store_name = opcode.opmap["STORE_NAME"]
+    delete_name = opcode.opmap.get("DELETE_NAME")
+
+    def ops(*names):
+        return {opcode.opmap[k] for k in names if k in opcode.opmap}
+
+    return_ops = ops("RETURN_VALUE", "RETURN_CONST")
+    stop_ops = return_ops | ops("RAISE_VARARGS", "RERAISE")
+    uncond = ops(
+        "JUMP_FORWARD", "JUMP_ABSOLUTE", "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT"
+    )
+    cond = {
+        op
+        for name, op in opcode.opmap.items()
+        if name.startswith(("POP_JUMP", "JUMP_IF"))
+    } | ops("FOR_ITER")
+
+    index_of = {ins.offset: i for i, ins in enumerate(instrs)}
+    preds = [[] for _ in instrs]
+    for i, ins in enumerate(instrs):
+        t = index_of.get(ins.argval)
+        if ins.opcode in stop_ops:
+            targets = []
+        elif ins.opcode in uncond:
+            targets = [t] if t is not None else []
+        elif ins.opcode in cond:
+            targets = [i + 1] if i + 1 < n else []
+            if t is not None and t not in targets:
+                targets.append(t)
+        else:
+            targets = [i + 1] if i + 1 < n else []
+        for j in targets:
+            preds[j].append(i)
+
+    def transfer(bound, ins):
+        out = set(bound)
+        if ins.opcode == store_name:
+            out.add(ins.argval)
+        elif delete_name is not None and ins.opcode == delete_name:
+            out.discard(ins.argval)
+        return frozenset(out)
+
+    universe = frozenset(ins.argval for ins in instrs if ins.opcode == store_name)
+    init_bound = universe.intersection(("__name__", "__qualname__"))
+    bound_after = [
+        transfer(init_bound if i == 0 else universe, ins)
+        for i, ins in enumerate(instrs)
+    ]
+    changed = True
+    while changed:
+        changed = False
+        for i, ins in enumerate(instrs):
+            b = set(init_bound if i == 0 else universe)
+            for p in preds[i]:
+                b.intersection_update(bound_after[p])
+            after = transfer(b, ins)
+            if after != bound_after[i]:
+                bound_after[i] = after
+                changed = True
+
+    names = []
+    exit_bound = None
+    for i, ins in enumerate(instrs):
+        b = set(init_bound if i == 0 else universe)
+        for p in preds[i]:
+            b.intersection_update(bound_after[p])
+        if ins.opcode == load_name and ins.argval not in b:
+            if ins.argval not in names:
+                names.append(ins.argval)
+        if ins.opcode in return_ops:
+            exit_bound = b if exit_bound is None else exit_bound & b
+    if exit_bound is None:
+        exit_bound = set(universe)
+    return names, frozenset(exit_bound)
 
 
 def _extract_class_dict(cls):

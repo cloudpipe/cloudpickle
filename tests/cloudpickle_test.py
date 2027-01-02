@@ -2526,6 +2526,143 @@ class CloudPickleTest(unittest.TestCase):
         inner_func = depickled_factory()
         assert inner_func() == _TEST_GLOBAL_VARIABLE
 
+    def test_globals_read_only_in_class_body(self):
+        # Regression test for #609: a global read only inside the body of a
+        # class defined in a by-value function must be serialized too.
+
+        def f():
+            class Rec:
+                q = _TEST_GLOBAL_VARIABLE
+
+            return Rec.q
+
+        assert f() == _TEST_GLOBAL_VARIABLE
+        depickled_f = pickle_depickle(f, protocol=self.protocol)
+        assert depickled_f() == _TEST_GLOBAL_VARIABLE
+
+    def test_globals_read_only_in_class_body_subprocess(self):
+        def f():
+            class Rec:
+                q = _TEST_GLOBAL_VARIABLE2
+
+            return Rec.q
+
+        assert f() == _TEST_GLOBAL_VARIABLE2
+        cloned_f = subprocess_pickle_echo(f, protocol=self.protocol)
+        assert cloned_f() == _TEST_GLOBAL_VARIABLE2
+
+    def test_class_body_shadowed_unpicklable_global(self):
+        # A class-local binding read after assignment must NOT pull in a
+        # same-named unpicklable global from the enclosing function globals.
+        import threading
+
+        mod_globals = globals()
+        sentinel = object()
+        old = mod_globals.get("_test_shadow_resource", sentinel)
+        mod_globals["_test_shadow_resource"] = threading.Lock()
+        try:
+
+            def factory():
+                class Record:
+                    _test_shadow_resource = 42
+                    value = _test_shadow_resource
+
+                return Record.value
+
+            assert factory() == 42
+            depickled_factory = pickle_depickle(factory, protocol=self.protocol)
+            assert depickled_factory() == 42
+        finally:
+            if old is sentinel:
+                del mod_globals["_test_shadow_resource"]
+            else:
+                mod_globals["_test_shadow_resource"] = old
+
+    def test_class_body_conditional_assignment_global_fallback(self):
+        # When a name may not have been bound locally on every path reaching a
+        # class-scope read, the global fallback must still be pickled.
+        mod_globals = globals()
+        sentinel = object()
+        old = mod_globals.get("_test_fallback_value", sentinel)
+        mod_globals["_test_fallback_value"] = 99
+        try:
+
+            def f(cond):
+                class C:
+                    if cond:
+                        _test_fallback_value = 1
+                    y = _test_fallback_value
+
+                return C.y
+
+            assert f(False) == 99
+            depickled_f = pickle_depickle(f, protocol=self.protocol)
+            assert depickled_f(False) == 99
+            assert depickled_f(True) == 1
+        finally:
+            if old is sentinel:
+                del mod_globals["_test_fallback_value"]
+            else:
+                mod_globals["_test_fallback_value"] = old
+
+    def test_class_body_annotation_global(self):
+        def f():
+            class C:
+                p: RaiserOnPickle
+
+            return C
+
+        depickled_cls = pickle_depickle(f, protocol=self.protocol)()
+        assert depickled_cls.__annotations__ == {"p": RaiserOnPickle}
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 12),
+        reason="type statement requires Python 3.12+",
+    )
+    def test_class_scope_type_alias_global_and_shadowing(self):
+        import threading
+
+        def make_func(src, g):
+            # Build Python 3.12+ syntax via compile so ruff py38 parsing and
+            # older interpreters can still parse/import this test module.
+            mod_code = compile(textwrap.dedent(src), "<type_alias_test>", "exec")
+            fn_code = next(
+                c
+                for c in mod_code.co_consts
+                if isinstance(c, types.CodeType) and c.co_name == "f"
+            )
+            return types.FunctionType(fn_code, g)
+
+        f_global = make_func(
+            """
+            def f():
+                class C:
+                    type Inner = RaiserOnPickle
+                return C
+            """,
+            dict(globals(), __name__="virtual_type_alias_mod"),
+        )
+        depickled_cls = pickle_depickle(f_global, protocol=self.protocol)()
+        inner_alias = depickled_cls.__dict__["Inner"]
+        assert inner_alias.__value__ is RaiserOnPickle
+
+        # Class-local binding shadows an unpicklable global in lazy value
+        g_shadow = dict(globals(), __name__="virtual_type_alias_mod")
+        g_shadow["_AliasShadowG"] = threading.Lock()
+        f_shadow = make_func(
+            """
+            def f():
+                class C:
+                    _AliasShadowG = int
+                    type Inner = _AliasShadowG
+                return C
+            """,
+            g_shadow,
+        )
+        depickled_shadow = pickle_depickle(f_shadow, protocol=self.protocol)()
+        shadow_alias = depickled_shadow.__dict__["Inner"]
+        assert shadow_alias.__value__ is int
+
     # TODO: remove this xfail when we drop support for Python 3.8. We don't
     # plan to fix it because Python 3.8 is EOL.
     @pytest.mark.skipif(
